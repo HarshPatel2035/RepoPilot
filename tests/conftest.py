@@ -6,6 +6,7 @@ import numpy as np
 import psycopg
 import pytest
 
+from repopilot.llm import Completion
 from repopilot.store import Store
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
@@ -41,9 +42,9 @@ class FakeAnswerer:
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[dict]]] = []
 
-    def answer(self, question: str, hits: list[dict]) -> str:
+    def answer(self, question: str, hits: list[dict]) -> Completion:
         self.calls.append((question, hits))
-        return "fake answer"
+        return Completion("fake answer", input_tokens=1_000, output_tokens=200)
 
 
 @pytest.fixture

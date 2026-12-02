@@ -21,6 +21,7 @@ dependencies = [
     "langchain-core>=1.0",
     "langchain-groq>=1.0",
     "langgraph>=1.0",
+    "prometheus-client>=0.20",
 ]
 
 [project.optional-dependencies]

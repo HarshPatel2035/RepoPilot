@@ -47,6 +47,9 @@ class AgentResult:
     answer: str
     evidence: tuple[dict[str, Any], ...]  # everything the tools showed the model
     steps: tuple[dict[str, Any], ...]  # tool calls in order: {"tool": name, "args": {...}}
+    llm_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
 
     @property
     def sources(self) -> tuple[str, ...]:
@@ -79,7 +82,16 @@ class RepoAgent:
             for call in message.tool_calls
         )
         answer = _text(messages[-1]) if isinstance(messages[-1], AIMessage) else ""
-        return AgentResult(answer=answer or NO_ANSWER, evidence=tuple(evidence), steps=steps)
+        replies = [m for m in messages if isinstance(m, AIMessage)]
+        usage = [m.usage_metadata or {} for m in replies]
+        return AgentResult(
+            answer=answer or NO_ANSWER,
+            evidence=tuple(evidence),
+            steps=steps,
+            llm_calls=len(replies),
+            input_tokens=sum(u.get("input_tokens", 0) for u in usage),
+            output_tokens=sum(u.get("output_tokens", 0) for u in usage),
+        )
 
     def _build(self, tools: list) -> Any:
         with_tools = self._llm.bind_tools(tools)

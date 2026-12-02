@@ -19,6 +19,7 @@ from repopilot.evals.runner import (
     rag_pipeline,
     report_to_markdown,
 )
+from repopilot.llm import Completion
 from repopilot.store import Store
 from tests.conftest import TEST_DATABASE_URL, FakeAnswerer, HashEmbedder, requires_db
 from tests.fakes import ScriptedChatModel, tool_call
@@ -84,9 +85,10 @@ class FixedJudge:
 
 
 class CitingAnswerer(FakeAnswerer):
-    def answer(self, question: str, hits: list[dict]) -> str:
+    def answer(self, question: str, hits: list[dict]) -> Completion:
         top = hits[0]
-        return f"See [{top['path']}:{top['start_line']}-{top['end_line']}] and [fake.py:1-2]"
+        text = f"See [{top['path']}:{top['start_line']}-{top['end_line']}] and [fake.py:1-2]"
+        return Completion(text, input_tokens=0, output_tokens=0)
 
 
 def test_evaluate_generation_combines_judge_scores_and_citation_checks(

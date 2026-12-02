@@ -11,6 +11,7 @@ import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from repopilot.ingest import Chunk
 
@@ -41,6 +42,25 @@ CREATE TABLE IF NOT EXISTS chunks (
     tsv        tsvector GENERATED ALWAYS AS (to_tsvector('english', path || ' ' || content)) STORED
 );
 CREATE INDEX IF NOT EXISTS chunks_repo_idx ON chunks (repo_id);
+CREATE TABLE IF NOT EXISTS traces (
+    id            BIGSERIAL PRIMARY KEY,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    endpoint      TEXT NOT NULL,
+    repo_id       BIGINT REFERENCES repos(id) ON DELETE SET NULL,
+    question      TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    error         TEXT,
+    latency_ms    DOUBLE PRECISION NOT NULL,
+    retrieval_ms  DOUBLE PRECISION,
+    llm_ms        DOUBLE PRECISION,
+    llm_calls     INT NOT NULL DEFAULT 0,
+    input_tokens  INT NOT NULL DEFAULT 0,
+    output_tokens INT NOT NULL DEFAULT 0,
+    cost_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
+    steps         JSONB NOT NULL DEFAULT '[]',
+    sources       JSONB NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS traces_created_idx ON traces (created_at DESC);
 CREATE TABLE IF NOT EXISTS files (
     repo_id BIGINT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     path    TEXT NOT NULL,
@@ -79,6 +99,21 @@ FULL OUTER JOIN kw ON vec.id = kw.id
 JOIN chunks c ON c.id = COALESCE(vec.id, kw.id)
 ORDER BY score DESC, c.id
 LIMIT %(k)s
+"""
+
+
+# {key} and {group} are fixed SQL fragments from trace_stats, never user input.
+_STATS = """
+SELECT {key}
+       count(*) AS requests,
+       count(*) FILTER (WHERE status = 'error') AS errors,
+       COALESCE(sum(cost_usd), 0) AS cost_usd,
+       COALESCE(sum(input_tokens + output_tokens), 0) AS tokens,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) AS p50_latency_ms,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_latency_ms
+FROM traces
+WHERE created_at >= now() - make_interval(days => %s)
+{group}
 """
 
 
@@ -184,6 +219,62 @@ class Store:
                 "SELECT content FROM files WHERE repo_id = %s AND path = %s", (repo_id, path)
             ).fetchone()
         return row["content"] if row else None
+
+    def add_trace(
+        self,
+        *,
+        endpoint: str,
+        question: str,
+        status: str,
+        latency_ms: float,
+        repo_id: int | None = None,
+        error: str | None = None,
+        retrieval_ms: float | None = None,
+        llm_ms: float | None = None,
+        llm_calls: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float = 0.0,
+        steps: Sequence[dict[str, Any]] = (),
+        sources: Sequence[str] = (),
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO traces (endpoint, repo_id, question, status, error, latency_ms,
+                    retrieval_ms, llm_ms, llm_calls, input_tokens, output_tokens, cost_usd,
+                    steps, sources)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    endpoint, repo_id, question, status, error, latency_ms, retrieval_ms, llm_ms,
+                    llm_calls, input_tokens, output_tokens, cost_usd,
+                    Jsonb(list(steps)), Jsonb(list(sources)),
+                ),
+            )  # fmt: skip
+
+    def list_traces(self, limit: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM traces ORDER BY created_at DESC, id DESC LIMIT %s", (limit,)
+            ).fetchall()
+
+    def trace_stats(self, days: int) -> dict[str, Any]:
+        """Totals, per-endpoint and per-day (UTC) aggregates over the last `days` days."""
+        with self._connect() as conn:
+            total = conn.execute(_STATS.format(key="", group=""), (days,)).fetchone()
+            by_endpoint = conn.execute(
+                _STATS.format(key="endpoint,", group="GROUP BY endpoint ORDER BY endpoint"),
+                (days,),
+            ).fetchall()
+            daily = conn.execute(
+                _STATS.format(
+                    key="(created_at AT TIME ZONE 'UTC')::date AS day,",
+                    group="GROUP BY day ORDER BY day",
+                ),
+                (days,),
+            ).fetchall()
+        return {"total": total, "by_endpoint": by_endpoint, "daily": daily}
 
     def search(
         self,

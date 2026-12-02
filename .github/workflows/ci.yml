@@ -82,10 +82,28 @@ jobs:
           name: retrieval-eval
           path: eval-results/
 
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build  # type-checks with tsc first
+
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - run: docker build -t repopilot .
       - name: Smoke test the image imports the whole app
-        run: docker run --rm repopilot python -c "import repopilot.api, repopilot.evals.runner"
+        run: |
+          docker run --rm repopilot python -c "import repopilot.api, repopilot.evals.runner"
+          docker run --rm repopilot test -f web/dist/index.html

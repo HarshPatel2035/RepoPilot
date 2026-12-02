@@ -25,5 +25,11 @@ class Settings(BaseSettings):
     github_token: str = ""
     # Folder with model.onnx + tokenizer.json from `python -m repopilot.classifier export`.
     classifier_dir: str = ""
+    # LLM list prices in USD per million tokens, for cost tracking. Defaults: Groq's price for
+    # llama-3.3-70b-versatile when this was written; check the provider's current pricing.
+    llm_input_usd_per_mtok: float = 0.59
+    llm_output_usd_per_mtok: float = 0.79
+    # Built React UI (`npm run build` in web/); served at / when it exists.
+    web_dir: str = "web/dist"
     max_file_bytes: int = 200_000
     max_repo_files: int = 5_000

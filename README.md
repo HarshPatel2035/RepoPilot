@@ -6,9 +6,9 @@ RepoPilot clones a repository, splits its source into line-numbered chunks, embe
 Postgres with pgvector, and answers questions with **hybrid retrieval** (vector + keyword search,
 merged with Reciprocal Rank Fusion) and an LLM that must cite `[path:start-end]` for every claim.
 
-> Status: **Phase 4 of 6** — RAG API, a LangGraph agent that investigates code and drafts
-> GitHub issue replies, and a LoRA-tuned issue classifier, with a retrieval quality gate in CI.
-> See [Roadmap](#roadmap).
+> Status: **Phase 5 of 6** — RAG API, a LangGraph agent that investigates code and drafts
+> GitHub issue replies, a LoRA-tuned issue classifier, a React UI and request tracing with a
+> latency and cost dashboard. See [Roadmap](#roadmap).
 
 ## Evaluation
 
@@ -52,7 +52,7 @@ cp .env.example .env          # then add your GROQ_API_KEY (free at console.groq
 docker compose up --build
 ```
 
-The API docs are at http://localhost:8000/docs.
+The web UI is at http://localhost:8000 and the API docs at http://localhost:8000/docs.
 
 ```bash
 # 1. Index a repository (returns immediately, indexing runs in the background)
@@ -91,6 +91,37 @@ Response shape (sources are real retrieval results for this question; answer tex
 | `POST` | `/repos/{id}/agent` | Ask the agent; it searches and reads files over several steps and returns the answer, sources and every tool call it made |
 | `POST` | `/repos/{id}/issues/{n}/draft-reply` | Read GitHub issue `n` and draft a reply for a maintainer to review, with its predicted type. Never posts anything |
 | `POST` | `/classify-issue` | Classify an issue's title and body as bug, feature or question, with probabilities |
+| `GET` | `/traces?limit=50` | Recent LLM-backed requests: latency breakdown, tokens, cost, tool steps, errors |
+| `GET` | `/stats?days=14` | Request count, error rate, p50/p95 latency, tokens and cost: total, per endpoint, per day |
+| `GET` | `/metrics` | Prometheus metrics |
+
+## Web UI and observability
+
+A React + TypeScript UI (Vite, no UI framework) served by FastAPI from the same container:
+
+- **Repositories**: add a GitHub repo and watch it index.
+- **Ask / Agent / Draft issue reply**: answers render citations as links to the exact lines on
+  GitHub; the agent view lists every tool call and the evidence it read; drafts show the
+  predicted issue type. Model output is only ever rendered as text, never as HTML, and links
+  are built only from validated repo URLs and paths.
+- **Classify issue**: the LoRA classifier with class probabilities.
+- **Dashboard**: requests, error rate, p50/p95 latency, tokens and estimated cost, with daily
+  charts (hand-built SVG with hover tooltips and a table view) and a table of recent requests.
+
+Every `/ask`, `/agent` and `/draft-reply` call is stored as a **trace** in Postgres: total
+latency, retrieval vs LLM time, LLM calls, input/output tokens, estimated cost, the agent's tool
+steps, the sources used and the user-facing error, if any. Cost uses list prices set in
+`LLM_INPUT_USD_PER_MTOK` / `LLM_OUTPUT_USD_PER_MTOK`. A failure to store a trace is logged and
+never fails the request. The same numbers are exported as Prometheus metrics
+(`repopilot_requests_total`, `repopilot_request_seconds`, `repopilot_llm_tokens_total`,
+`repopilot_llm_cost_usd_total`) for Grafana or alerting.
+
+The UI is served with a strict Content-Security-Policy (scripts only from its own origin, no
+framing), `index.html` with `no-cache` so deploys show up at once, and content-hashed assets
+cached for a year.
+
+**Not yet:** there is no authentication. The dashboard shows every question asked, so the app
+must not be exposed publicly until Phase 6 adds auth.
 
 ## Issue classifier
 
@@ -183,11 +214,16 @@ ruff check . && ruff format --check .
 
 # Run the API against your own Postgres (needs the pgvector extension available)
 uvicorn --factory repopilot.api:create_app --reload
+
+# Frontend: dev server on :5173 that proxies API calls to :8000
+cd web && npm ci && npm run dev
+npm test && npm run build   # tests, type-check and production build into web/dist
 ```
 
 Tests use a deterministic hash embedder and a fake LLM, so they run offline and fast. CI runs
 lint, the full test suite against a real pgvector service container, the retrieval quality
-gate with the real embedding model, and a Docker build.
+gate with the real embedding model, frontend tests and build, and a Docker build that is
+smoke-tested to contain the whole app and the UI.
 
 ## Project layout
 
@@ -201,10 +237,12 @@ repopilot/
   llm.py         prompt building and Groq client
   retrieval.py   search modes + optional cross-encoder reranking
   agent/         LangGraph agent graph, read-only tools, GitHub issue client
+  observability.py  request tracing context, Prometheus metrics, LLM cost
   classifier/    issue dataset builder, TF-IDF and LoRA training, ONNX export and serving
   evals/         golden-set loader, metrics, LLM judge, eval runner and CLI
 evals/           golden question set, results and evaluation write-up
 tests/           unit tests + database-backed store, API and eval tests
+web/             React + TypeScript UI (Vite), built into web/dist
 ```
 
 ## Roadmap
@@ -216,5 +254,6 @@ tests/           unit tests + database-backed store, API and eval tests
    (a sandboxed "run tests" tool is deferred until there is a safe sandbox)
 4. **Issue classifier** — TF-IDF baseline vs LoRA-tuned DistilRoBERTa, tracked in MLflow,
    served via ONNX ✅
-5. **Frontend + observability** — React UI, tracing, latency and cost dashboard
+5. **Frontend + observability** — React UI, request tracing, Prometheus metrics, latency and
+   cost dashboard ✅
 6. **Deploy** — Azure Container Apps, CD from GitHub Actions

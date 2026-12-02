@@ -1,6 +1,7 @@
 """HTTP API. Run with: uvicorn --factory repopilot.api:create_app"""
 
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -9,9 +10,11 @@ from pathlib import Path
 from typing import Annotated, Any, Protocol
 
 import psycopg
-from fastapi import BackgroundTasks, FastAPI, HTTPException, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
+from fastapi.staticfiles import StaticFiles
 from langchain_core.language_models import BaseChatModel
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, field_validator
 
 from repopilot import indexer
@@ -29,12 +32,24 @@ from repopilot.config import Settings
 from repopilot.embeddings import Embedder, FastEmbedder
 from repopilot.ingest import IngestError, normalize_github_url
 from repopilot.llm import Answerer, GroqAnswerer
+from repopilot.observability import Metrics, elapsed_ms, traced
 from repopilot.retrieval import FastReranker, Reranker, retrieve
 from repopilot.store import Store
 
 log = logging.getLogger(__name__)
 IN_PROGRESS = frozenset({"pending", "indexing"})
 NO_LLM = "GROQ_API_KEY is not set on the server"
+# The UI loads nothing from other origins; inline style attributes come from React.
+UI_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+}
+API_DOCS = ("/docs", "/redoc")  # Swagger UI and ReDoc load their scripts from a CDN
 
 IssueFetcher = Callable[[str, str, int], Issue]
 
@@ -107,6 +122,25 @@ class DraftOut(BaseModel):
     issue_type_scores: dict[str, float] | None = None
 
 
+class TraceOut(BaseModel):
+    id: int
+    created_at: datetime
+    endpoint: str
+    repo_id: int | None
+    question: str
+    status: str
+    error: str | None
+    latency_ms: float
+    retrieval_ms: float | None
+    llm_ms: float | None
+    llm_calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    steps: list[dict[str, Any]]
+    sources: list[str]
+
+
 class IssueIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     body: str | None = Field(default=None, max_length=20_000)
@@ -165,6 +199,26 @@ def create_app(
             return None
         return OnnxIssueClassifier(model_dir)
 
+    metrics = Metrics()
+    prices = (settings.llm_input_usd_per_mtok, settings.llm_output_usd_per_mtok)
+
+    def record(trace: dict[str, Any]) -> None:
+        # Observability must never take a request down with it.
+        try:
+            store.add_trace(**trace)
+        except Exception:
+            log.exception("could not store trace for %s", trace["endpoint"])
+        metrics.observe(trace)
+
+    def trace_agent(trace: dict[str, Any], result: AgentResult) -> None:
+        trace.update(
+            llm_calls=result.llm_calls,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            steps=list(result.steps),
+            sources=list(result.sources),
+        )
+
     def require_agent() -> RepoAgent:
         if agent_llm is None:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NO_LLM)
@@ -175,7 +229,7 @@ def create_app(
         store.init_schema()
         yield
 
-    app = FastAPI(title="RepoPilot", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="RepoPilot", version="0.5.0", lifespan=lifespan)
 
     # Handlers are plain `def`: psycopg calls are blocking, so FastAPI runs them in a threadpool.
     @app.get("/health")
@@ -214,27 +268,43 @@ def create_app(
         _require_ready(store, repo_id)
         if answerer is None:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NO_LLM)
-        hits = retrieve(
-            store,
-            get_embedder(),
-            repo_id,
-            body.question,
-            body.top_k or settings.top_k,
-            mode=settings.search_mode,
-            reranker=get_reranker(),
-        )
-        try:
-            text = answerer.answer(body.question, hits)
-        except Exception as exc:
-            log.exception("LLM call failed for repo %s", repo_id)
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "the language model failed") from exc
-        return AskOut(answer=text, sources=[Source(**h) for h in hits])
+        with traced("ask", repo_id, body.question, record, prices) as trace:
+            started = time.perf_counter()
+            hits = retrieve(
+                store,
+                get_embedder(),
+                repo_id,
+                body.question,
+                body.top_k or settings.top_k,
+                mode=settings.search_mode,
+                reranker=get_reranker(),
+            )
+            trace["retrieval_ms"] = elapsed_ms(started)
+            trace["sources"] = [f"{h['path']}:{h['start_line']}-{h['end_line']}" for h in hits]
+            started = time.perf_counter()
+            try:
+                completion = answerer.answer(body.question, hits)
+            except Exception as exc:
+                log.exception("LLM call failed for repo %s", repo_id)
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY, "the language model failed"
+                ) from exc
+            trace.update(
+                llm_ms=elapsed_ms(started),
+                llm_calls=1,
+                input_tokens=completion.input_tokens,
+                output_tokens=completion.output_tokens,
+            )
+        return AskOut(answer=completion.text, sources=[Source(**h) for h in hits])
 
     @app.post("/repos/{repo_id}/agent", response_model=AgentOut)
     def ask_agent(repo_id: int, body: AgentIn) -> AgentOut:
         """Like /ask, but the agent searches and reads files over several steps."""
         _require_ready(store, repo_id)
-        result = _run_agent(require_agent(), repo_id, body.question)
+        agent = require_agent()
+        with traced("agent", repo_id, body.question, record, prices) as trace:
+            result = _run_agent(agent, repo_id, body.question)
+            trace_agent(trace, result)
         return AgentOut(answer=result.answer, sources=list(result.sources), steps=result.steps)
 
     @app.post("/repos/{repo_id}/issues/{number}/draft-reply", response_model=DraftOut)
@@ -250,7 +320,10 @@ def create_app(
         except GitHubError as exc:
             log.warning("GitHub request failed for %s/%s#%s: %s", owner, name, number, exc)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "could not read the issue") from exc
-        result = _run_agent(agent, repo_id, issue_task(issue))
+        question = f"Draft reply to issue #{number}: {issue.title}"
+        with traced("draft_reply", repo_id, question, record, prices) as trace:
+            result = _run_agent(agent, repo_id, issue_task(issue))
+            trace_agent(trace, result)
         classifier = get_classifier()
         scores = classifier.classify_issue(issue.title, issue.body) if classifier else None
         return DraftOut(
@@ -274,7 +347,48 @@ def create_app(
         scores = classifier.classify_issue(body.title, body.body)
         return IssueTypeOut(label=max(scores, key=scores.get), scores=scores)
 
+    @app.get("/traces", response_model=list[TraceOut])
+    def list_traces(limit: Annotated[int, Query(ge=1, le=500)] = 50) -> list[dict]:
+        """Most recent LLM-backed requests, newest first."""
+        return store.list_traces(limit)
+
+    @app.get("/stats")
+    def stats(days: Annotated[int, Query(ge=1, le=365)] = 14) -> dict[str, Any]:
+        """Requests, error rate, latency percentiles, tokens and cost, overall and per day."""
+        raw = store.trace_stats(days)
+        return {
+            "days": days,
+            "total": _with_error_rate(raw["total"]),
+            "by_endpoint": [_with_error_rate(row) for row in raw["by_endpoint"]],
+            "daily": [_with_error_rate(row) for row in raw["daily"]],
+        }
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics() -> Response:
+        return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_LATEST)
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next: Callable) -> Response:
+        response = await call_next(request)
+        is_html = response.headers.get("content-type", "").startswith("text/html")
+        if is_html and request.url.path not in API_DOCS:
+            response.headers.update(UI_SECURITY_HEADERS)
+            response.headers["Cache-Control"] = "no-cache"  # always pick up a new deploy
+        elif request.url.path.startswith("/assets/"):
+            # Vite puts a content hash in asset names, so they can be cached forever.
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+    web_dir = Path(settings.web_dir)
+    if (web_dir / "index.html").exists():
+        # Mounted last, so every API route above takes precedence over the UI.
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
     return app
+
+
+def _with_error_rate(row: dict[str, Any]) -> dict[str, Any]:
+    requests = row["requests"]
+    return {**row, "error_rate": row["errors"] / requests if requests else 0.0}
 
 
 def _run_agent(agent: RepoAgent, repo_id: int, task: str) -> AgentResult:

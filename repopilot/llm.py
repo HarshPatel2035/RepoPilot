@@ -1,5 +1,6 @@
 """Turn retrieved chunks into a grounded, cited answer."""
 
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 SYSTEM_PROMPT = """You are RepoPilot, an expert on one code repository.
@@ -9,8 +10,15 @@ If the context does not contain the answer, say you could not find it in the rep
 Do not invent files, functions or behaviour."""
 
 
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    input_tokens: int  # prompt tokens, as billed by the provider
+    output_tokens: int
+
+
 class Answerer(Protocol):
-    def answer(self, question: str, hits: list[dict[str, Any]]) -> str: ...
+    def answer(self, question: str, hits: list[dict[str, Any]]) -> Completion: ...
 
 
 def build_messages(question: str, hits: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -32,8 +40,13 @@ class GroqAnswerer:
         self._client = Groq(api_key=api_key, timeout=timeout_seconds)
         self._model = model
 
-    def answer(self, question: str, hits: list[dict[str, Any]]) -> str:
+    def answer(self, question: str, hits: list[dict[str, Any]]) -> Completion:
         response = self._client.chat.completions.create(
             model=self._model, messages=build_messages(question, hits), temperature=0.1
         )
-        return response.choices[0].message.content or ""
+        usage = response.usage
+        return Completion(
+            text=response.choices[0].message.content or "",
+            input_tokens=usage.prompt_tokens if usage else 0,
+            output_tokens=usage.completion_tokens if usage else 0,
+        )

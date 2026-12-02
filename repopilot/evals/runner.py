@@ -134,7 +134,7 @@ def rag_pipeline(
 
     def run(question: str) -> tuple[str, list[dict[str, Any]]]:
         hits = retrieve(store, embedder, repo_id, question, k, mode=mode, reranker=reranker)
-        return answerer.answer(question, hits), hits
+        return answerer.answer(question, hits).text, hits
 
     return run
 

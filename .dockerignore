@@ -6,3 +6,9 @@
 .ruff_cache
 tests
 *.egg-info
+web/node_modules
+web/dist
+data
+models
+mlruns
+mlflow.db

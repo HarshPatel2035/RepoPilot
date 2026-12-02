@@ -1,3 +1,12 @@
+# Stage 1: build the React UI. Only the static files reach the final image.
+FROM node:22-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: the API, which also serves the UI.
 FROM python:3.13-slim
 
 # git is needed to clone the repositories being indexed.
@@ -9,6 +18,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY repopilot ./repopilot
 RUN pip install --no-cache-dir .
+COPY --from=web /web/dist ./web/dist
 
 # Run as a non-root user; the model cache dir must exist so the Compose volume inherits ownership.
 RUN useradd --create-home app \
