@@ -23,5 +23,7 @@ class Settings(BaseSettings):
     agent_max_tool_rounds: int = 6
     # Optional: raises GitHub's unauthenticated limit of 60 issue requests per hour.
     github_token: str = ""
+    # Folder with model.onnx + tokenizer.json from `python -m repopilot.classifier export`.
+    classifier_dir: str = ""
     max_file_bytes: int = 200_000
     max_repo_files: int = 5_000

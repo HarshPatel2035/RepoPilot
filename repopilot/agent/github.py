@@ -50,7 +50,9 @@ def fetch_issue(
         headers["Authorization"] = f"Bearer {token}"
     base = f"{API}/repos/{owner}/{repo}/issues/{number}"
     owns_client = client is None
-    http = client or httpx.Client(timeout=TIMEOUT_SECONDS)
+    http = client or httpx.Client(
+        timeout=TIMEOUT_SECONDS, follow_redirects=True
+    )  # renamed repos 301
     try:
         issue = _get_json(http, base, headers)
         comments = _get_json(http, f"{base}/comments", headers, {"per_page": MAX_COMMENTS})

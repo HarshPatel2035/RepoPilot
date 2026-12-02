@@ -6,8 +6,9 @@ RepoPilot clones a repository, splits its source into line-numbered chunks, embe
 Postgres with pgvector, and answers questions with **hybrid retrieval** (vector + keyword search,
 merged with Reciprocal Rank Fusion) and an LLM that must cite `[path:start-end]` for every claim.
 
-> Status: **Phase 3 of 6** — RAG API plus a LangGraph agent that investigates code and drafts
-> GitHub issue replies, with a retrieval quality gate in CI. See [Roadmap](#roadmap).
+> Status: **Phase 4 of 6** — RAG API, a LangGraph agent that investigates code and drafts
+> GitHub issue replies, and a LoRA-tuned issue classifier, with a retrieval quality gate in CI.
+> See [Roadmap](#roadmap).
 
 ## Evaluation
 
@@ -88,7 +89,26 @@ Response shape (sources are real retrieval results for this question; answer tex
 | `GET` | `/repos/{id}` | One repo's status, chunk count and error |
 | `POST` | `/repos/{id}/ask` | Ask a question; returns the answer and its sources |
 | `POST` | `/repos/{id}/agent` | Ask the agent; it searches and reads files over several steps and returns the answer, sources and every tool call it made |
-| `POST` | `/repos/{id}/issues/{n}/draft-reply` | Read GitHub issue `n` and draft a reply for a maintainer to review. Never posts anything |
+| `POST` | `/repos/{id}/issues/{n}/draft-reply` | Read GitHub issue `n` and draft a reply for a maintainer to review, with its predicted type. Never posts anything |
+| `POST` | `/classify-issue` | Classify an issue's title and body as bug, feature or question, with probabilities |
+
+## Issue classifier
+
+A bug / feature / question classifier trained on 5,890 real issues from five big repos, with one
+repo (pandas) held out entirely to test generalisation. Full write-up in
+[evals/README.md](evals/README.md#issue-classifier-bug--feature--question).
+
+| Model | Test macro-F1 | Held-out repo macro-F1 | Latency (CPU) |
+|---|---|---|---|
+| TF-IDF + logistic regression | **0.849** | 0.672 | 0.3 ms |
+| **DistilRoBERTa + LoRA (served)** | 0.839 | **0.725** | ~50 ms |
+
+The two tie on repos seen in training, but LoRA is better on the unseen repo (+0.053 macro-F1,
+paired bootstrap 95% interval +0.021 to +0.084), which is the case that matters for new repos.
+It is served as an ONNX model, so the API image needs no PyTorch; the export fails unless ONNX
+matches PyTorch, which is why int8 quantisation (8% of labels changed) was rejected. Training
+runs are tracked in MLflow. The classifier is optional: set `CLASSIFIER_DIR` to the exported
+folder (Compose mounts `./models/issue-classifier`).
 
 ## Agent
 
@@ -181,6 +201,7 @@ repopilot/
   llm.py         prompt building and Groq client
   retrieval.py   search modes + optional cross-encoder reranking
   agent/         LangGraph agent graph, read-only tools, GitHub issue client
+  classifier/    issue dataset builder, TF-IDF and LoRA training, ONNX export and serving
   evals/         golden-set loader, metrics, LLM judge, eval runner and CLI
 evals/           golden question set, results and evaluation write-up
 tests/           unit tests + database-backed store, API and eval tests
@@ -193,6 +214,7 @@ tests/           unit tests + database-backed store, API and eval tests
    eval gate in CI ✅
 3. **Agent** — LangGraph agent with search, list and read tools; drafts GitHub issue replies ✅
    (a sandboxed "run tests" tool is deferred until there is a safe sandbox)
-4. **Issue classifier** — scikit-learn baseline vs LoRA-tuned small model, tracked in MLflow
+4. **Issue classifier** — TF-IDF baseline vs LoRA-tuned DistilRoBERTa, tracked in MLflow,
+   served via ONNX ✅
 5. **Frontend + observability** — React UI, tracing, latency and cost dashboard
 6. **Deploy** — Azure Container Apps, CD from GitHub Actions

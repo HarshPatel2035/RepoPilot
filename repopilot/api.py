@@ -5,7 +5,8 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import cache
-from typing import Annotated, Any
+from pathlib import Path
+from typing import Annotated, Any, Protocol
 
 import psycopg
 from fastapi import BackgroundTasks, FastAPI, HTTPException, status
@@ -23,6 +24,7 @@ from repopilot.agent.github import (
     owner_repo,
 )
 from repopilot.agent.graph import AgentResult, RepoAgent
+from repopilot.classifier.serve import MODEL_FILE, OnnxIssueClassifier
 from repopilot.config import Settings
 from repopilot.embeddings import Embedder, FastEmbedder
 from repopilot.ingest import IngestError, normalize_github_url
@@ -35,6 +37,10 @@ IN_PROGRESS = frozenset({"pending", "indexing"})
 NO_LLM = "GROQ_API_KEY is not set on the server"
 
 IssueFetcher = Callable[[str, str, int], Issue]
+
+
+class IssueClassifier(Protocol):
+    def classify_issue(self, title: str, body: str | None) -> dict[str, float]: ...
 
 
 class RepoIn(BaseModel):
@@ -97,6 +103,18 @@ class DraftOut(BaseModel):
     draft: str  # for a maintainer to review; RepoPilot never posts to GitHub
     sources: list[str]
     steps: list[Step]
+    issue_type: str | None = None  # bug / feature / question, when the classifier is loaded
+    issue_type_scores: dict[str, float] | None = None
+
+
+class IssueIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    body: str | None = Field(default=None, max_length=20_000)
+
+
+class IssueTypeOut(BaseModel):
+    label: str
+    scores: dict[str, float]
 
 
 def create_app(
@@ -107,6 +125,7 @@ def create_app(
     answerer: Answerer | None = None,
     agent_llm: BaseChatModel | None = None,
     issue_fetcher: IssueFetcher | None = None,
+    issue_classifier: IssueClassifier | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     store = store or Store(settings.database_url, settings.embed_dim)
@@ -135,6 +154,17 @@ def create_app(
     def get_reranker() -> Reranker | None:
         return FastReranker(settings.rerank_model) if settings.rerank else None
 
+    @cache
+    def get_classifier() -> IssueClassifier | None:
+        if issue_classifier is not None:
+            return issue_classifier
+        model_dir = Path(settings.classifier_dir) if settings.classifier_dir else None
+        if model_dir is None or not (model_dir / MODEL_FILE).exists():
+            if model_dir is not None:
+                log.warning("CLASSIFIER_DIR %s has no %s; classifier off", model_dir, MODEL_FILE)
+            return None
+        return OnnxIssueClassifier(model_dir)
+
     def require_agent() -> RepoAgent:
         if agent_llm is None:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NO_LLM)
@@ -145,7 +175,7 @@ def create_app(
         store.init_schema()
         yield
 
-    app = FastAPI(title="RepoPilot", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="RepoPilot", version="0.4.0", lifespan=lifespan)
 
     # Handlers are plain `def`: psycopg calls are blocking, so FastAPI runs them in a threadpool.
     @app.get("/health")
@@ -221,13 +251,28 @@ def create_app(
             log.warning("GitHub request failed for %s/%s#%s: %s", owner, name, number, exc)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "could not read the issue") from exc
         result = _run_agent(agent, repo_id, issue_task(issue))
+        classifier = get_classifier()
+        scores = classifier.classify_issue(issue.title, issue.body) if classifier else None
         return DraftOut(
             issue_title=issue.title,
             issue_url=issue.url,
             draft=result.answer,
             sources=list(result.sources),
             steps=result.steps,
+            issue_type=max(scores, key=scores.get) if scores else None,
+            issue_type_scores=scores,
         )
+
+    @app.post("/classify-issue", response_model=IssueTypeOut)
+    def classify_issue(body: IssueIn) -> IssueTypeOut:
+        """Bug / feature / question for an issue's title and body, with class probabilities."""
+        classifier = get_classifier()
+        if classifier is None:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "no classifier model; set CLASSIFIER_DIR"
+            )
+        scores = classifier.classify_issue(body.title, body.body)
+        return IssueTypeOut(label=max(scores, key=scores.get), scores=scores)
 
     return app
 

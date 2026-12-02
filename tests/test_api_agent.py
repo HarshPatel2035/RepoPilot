@@ -42,14 +42,17 @@ def _make_client(
     responses: list[AIMessage] | None,
     fetcher: Callable[[str, str, int], Issue] | None = None,
     log: CallLog | None = None,
+    classifier: object | None = None,
+    classifier_dir: str = "",
 ) -> TestClient:
     llm = None if responses is None else ScriptedChatModel(responses=responses, log=log)
     app = create_app(
-        Settings(database_url=TEST_DATABASE_URL, groq_api_key=""),
+        Settings(database_url=TEST_DATABASE_URL, groq_api_key="", classifier_dir=classifier_dir),
         store=store,
         embedder=HashEmbedder(),
         agent_llm=llm,
         issue_fetcher=fetcher or (lambda owner, repo, number: ISSUE),
+        issue_classifier=classifier,
     )
     return TestClient(app)
 
@@ -149,3 +152,53 @@ def test_agent_llm_failure_returns_502(make_client: Callable[..., TestClient]) -
     response = client.post(f"/repos/{repo_id}/agent", json={"question": "anything?"})
 
     assert response.status_code == 502
+
+
+class FakeClassifier:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str | None]] = []
+
+    def classify_issue(self, title: str, body: str | None) -> dict[str, float]:
+        self.calls.append((title, body))
+        return {"bug": 0.7, "feature": 0.2, "question": 0.1}
+
+
+def test_classify_issue_returns_label_and_scores(make_client: Callable[..., TestClient]) -> None:
+    fake = FakeClassifier()
+    client = make_client(None, classifier=fake)
+
+    response = client.post("/classify-issue", json={"title": "Crash on start", "body": "trace"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "label": "bug",
+        "scores": {"bug": 0.7, "feature": 0.2, "question": 0.1},
+    }
+    assert fake.calls == [("Crash on start", "trace")]
+    assert client.post("/classify-issue", json={"title": ""}).status_code == 422
+
+
+def test_classify_issue_without_a_model_returns_503(
+    make_client: Callable[..., TestClient], tmp_path: Path
+) -> None:
+    unconfigured = make_client(None)
+    empty_dir = make_client(None, classifier_dir=str(tmp_path))  # folder exists, no model
+
+    for client in (unconfigured, empty_dir):
+        response = client.post("/classify-issue", json={"title": "x"})
+        assert response.status_code == 503
+        assert "CLASSIFIER_DIR" in response.json()["detail"]
+
+
+def test_draft_reply_includes_the_predicted_issue_type(
+    make_client: Callable[..., TestClient],
+) -> None:
+    fake = FakeClassifier()
+    client = make_client([AIMessage(content="Thanks!")], classifier=fake)
+    repo_id = _ready_repo(client)
+
+    body = client.post(f"/repos/{repo_id}/issues/7/draft-reply").json()
+
+    assert body["issue_type"] == "bug"
+    assert body["issue_type_scores"]["bug"] == 0.7
+    assert fake.calls == [(ISSUE.title, ISSUE.body)]

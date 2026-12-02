@@ -22,6 +22,7 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql://repopilot:repopilot@db:5432/repopilot
+      CLASSIFIER_DIR: /models/issue-classifier
     depends_on:
       db:
         condition: service_healthy
@@ -29,6 +30,8 @@ services:
       - "8000:8000"
     volumes:
       - models:/home/app/.cache/fastembed
+      # Issue classifier from `python -m repopilot.classifier export`; optional, read-only.
+      - ./models/issue-classifier:/models/issue-classifier:ro
 
 volumes:
   pgdata:

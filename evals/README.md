@@ -89,3 +89,77 @@ python -m repopilot.evals generation                     # rag vs agent, needs G
 In CI, the `retrieval-eval` job runs on every push and fails the build if hybrid drops below
 hit rate 0.90 or MRR 0.50. The `generation-eval` workflow runs on demand from the Actions tab
 once a `GROQ_API_KEY` repository secret is added.
+
+## Issue classifier (bug / feature / question)
+
+### Data
+
+5,890 real GitHub issues labelled by each project's own maintainers, collected with
+`python -m repopilot.classifier collect` from React, Kubernetes, TensorFlow, TypeScript and
+pandas (up to 400 per repo and class, balanced). **pandas is held out entirely** (1,200 issues):
+it tests whether a model learned what a bug report looks like in general, or only the four
+training repos' wording. The rest is split 70/15/15 (3,283 / 703 / 704), stratified by label.
+
+Issue templates leak the label: TensorFlow's template literally contains "### Issue type: Bug".
+The cleaner drops template sections and bullet lines that name the issue type (including
+indented ones inside `<details>` blocks), cutting leaky texts from 168 to 2 of 5,890.
+
+### Results
+
+Every run is tracked in MLflow (params, per-split metrics, confusion matrices, model files).
+
+| Model | Test macro-F1 | **Held-out repo macro-F1** | p50 latency (1 issue, CPU) | Size | Train time |
+|---|---|---|---|---|---|
+| TF-IDF (1-2 grams) + logistic regression, C=10 | **0.849** | 0.672 | 0.3 ms | 3 MB | 7 s |
+| DistilRoBERTa + LoRA (r=8, 1.1% of params trained), 3 epochs on M2 GPU | 0.839 | **0.725** | 50 ms (PyTorch) | 331 MB | 6.4 min |
+
+Paired bootstrap (2,000 resamples of the same issues) for LoRA minus baseline:
+
+| Split | Macro-F1 difference | 95% interval |
+|---|---|---|
+| Test (repos seen in training) | −0.010 | −0.040 to +0.018: a tie |
+| Held-out pandas | **+0.053** | **+0.021 to +0.084**: LoRA is better |
+
+**Decision: serve LoRA.** RepoPilot meets repos it has never seen, which is the held-out case,
+where LoRA is reliably better. Classifying one issue costs well under a second, while
+`/draft-reply` already spends seconds on LLM calls.
+
+### Serving: ONNX, and why not int8
+
+The API image has no PyTorch. The LoRA weights are merged into the base model and exported to
+ONNX (`python -m repopilot.classifier export`), then run with ONNX Runtime and `tokenizers`,
+which the image already has through fastembed. The export is **gated on parity**: on 64 real
+test issues, ONNX probabilities must match PyTorch within 0.001, or the command fails.
+
+| Export | Max probability difference vs PyTorch | Same label | Size | Decision |
+|---|---|---|---|---|
+| fp32 | 0.00000 | 100% | 329 MB | **served** |
+| int8 (dynamic quantisation) | 0.217 | 92% | 83 MB | rejected by the parity gate |
+
+Two things found along the way: exporting with the default SDPA attention traced the example's
+length into the mask logic, so the export uses eager attention; and on Apple Silicon, ONNX
+Runtime's CPU kernels run this model at ~0.2-0.4 s per issue, while PyTorch takes ~50 ms because
+it uses Apple's Accelerate library. Latency on the Linux x86 deployment target still has to be
+measured (Phase 6).
+
+### Known limitations
+
+- **Short bug reports read as questions.** In this data only 8 of 132 short training issues
+  (under 300 characters) are bugs, because real bug reports fill in long templates, while short
+  issues quoting an error are usually support questions. Both models therefore label a short
+  "App crashes with TypeError" as a question. Fixing it needs repos without templates in the
+  training data.
+- Labels come from maintainers, who are not always consistent, and "question" covers support
+  requests in some repos and usage questions in others.
+- One held-out repo; another repo could generalise differently.
+
+### Reproduce
+
+```bash
+pip install -e ".[train]"
+GITHUB_TOKEN=... python -m repopilot.classifier collect   # ~90 GitHub API requests
+python -m repopilot.classifier baseline
+python -m repopilot.classifier lora                       # uses CUDA or Apple GPU if present
+python -m repopilot.classifier export                     # writes models/issue-classifier/
+mlflow ui --backend-store-uri sqlite:///mlflow.db         # browse the runs
+```
