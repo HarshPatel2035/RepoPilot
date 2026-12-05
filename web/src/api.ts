@@ -88,6 +88,11 @@ export interface Stats {
   daily: StatsRow[];
 }
 
+export interface Me {
+  admin: boolean;
+  auth_enabled: boolean;
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -124,6 +129,9 @@ const post = (body?: unknown): RequestInit => ({
 });
 
 export const api = {
+  me: () => request<Me>("/auth/me"),
+  login: (token: string) => request<{ admin: boolean }>("/auth/login", post({ token })),
+  logout: () => request<{ admin: boolean }>("/auth/logout", post()),
   listRepos: () => request<Repo[]>("/repos"),
   getRepo: (id: number) => request<Repo>(`/repos/${id}`),
   addRepo: (url: string) => request<Repo>("/repos", post({ url })),

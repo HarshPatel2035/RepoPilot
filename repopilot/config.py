@@ -29,6 +29,15 @@ class Settings(BaseSettings):
     # llama-3.3-70b-versatile when this was written; check the provider's current pricing.
     llm_input_usd_per_mtok: float = 0.59
     llm_output_usd_per_mtok: float = 0.79
+    # Auth for the public demo. Empty ADMIN_TOKEN = local dev mode, everything open.
+    admin_token: str = ""
+    require_auth: bool = False  # set in production: refuse to start without ADMIN_TOKEN
+    cookie_secure: bool = False  # set in production (HTTPS only)
+    session_hours: int = 12
+    trust_proxy: bool = False  # set behind an ingress that appends X-Forwarded-For
+    # Public (non-admin) limits on the LLM-backed endpoints.
+    public_requests_per_hour: int = 30
+    daily_budget_usd: float = 1.0
     # Built React UI (`npm run build` in web/); served at / when it exists.
     web_dir: str = "web/dist"
     max_file_bytes: int = 200_000

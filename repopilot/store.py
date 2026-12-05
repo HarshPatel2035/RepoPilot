@@ -253,6 +253,17 @@ class Store:
                 ),
             )  # fmt: skip
 
+    def cost_today_usd(self) -> float:
+        """Estimated LLM spend since midnight UTC, for the public demo's daily budget."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(sum(cost_usd), 0) AS cost FROM traces
+                WHERE created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                """
+            ).fetchone()
+        return float(row["cost"])
+
     def list_traces(self, limit: int) -> list[dict[str, Any]]:
         with self._connect() as conn:
             return conn.execute(

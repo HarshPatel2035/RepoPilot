@@ -149,6 +149,20 @@ code,
   background: var(--text-primary);
 }
 
+.account {
+  margin-left: auto;
+  font-size: 0.9rem;
+}
+
+.link-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent-ink);
+  font-weight: 500;
+  text-decoration: underline;
+}
+
 h1 {
   font-size: 2rem;
   letter-spacing: -0.035em;

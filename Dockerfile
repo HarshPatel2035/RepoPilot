@@ -28,5 +28,10 @@ USER app
 ENV FASTEMBED_CACHE_PATH=/home/app/.cache/fastembed \
     PYTHONUNBUFFERED=1
 
+# Bake the embedding model into the image (~130 MB): a container that scaled to zero then
+# answers its first request without downloading the model.
+RUN python -c "from fastembed import TextEmbedding; from repopilot.config import Settings; \
+TextEmbedding(Settings().embed_model)"
+
 EXPOSE 8000
 CMD ["uvicorn", "--factory", "repopilot.api:create_app", "--host", "0.0.0.0", "--port", "8000"]

@@ -9,7 +9,7 @@ export function repoName(url: string): string {
   return url.replace(/^https:\/\/github\.com\//, "");
 }
 
-export function Repos() {
+export function Repos({ isAdmin }: { isAdmin: boolean }) {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -56,26 +56,32 @@ export function Repos() {
         <div className="eyebrow">Index</div>
         <h1>Ask any GitHub repository</h1>
         <p className="lede">
-          Add a public repository. RepoPilot clones it, indexes the code with hybrid search, and
-          answers questions with citations to the exact lines.
+          RepoPilot clones a public repository, indexes the code with hybrid search, and answers
+          questions with citations to the exact lines.
         </p>
       </div>
 
-      <form className="panel row" onSubmit={submit}>
-        <div className="field grow">
-          <label htmlFor="repo-url">GitHub URL</label>
-          <input
-            id="repo-url"
-            placeholder="https://github.com/pallets/itsdangerous"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            required
-          />
-        </div>
-        <button type="submit" disabled={busy || !url.trim()}>
-          {busy ? "Adding…" : "Add repository"}
-        </button>
-      </form>
+      {isAdmin ? (
+        <form className="panel row" onSubmit={submit}>
+          <div className="field grow">
+            <label htmlFor="repo-url">GitHub URL</label>
+            <input
+              id="repo-url"
+              placeholder="https://github.com/pallets/itsdangerous"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              required
+            />
+          </div>
+          <button type="submit" disabled={busy || !url.trim()}>
+            {busy ? "Adding…" : "Add repository"}
+          </button>
+        </form>
+      ) : (
+        <p className="muted">
+          Pick an indexed repository below to ask it anything. Only the admin can index new ones.
+        </p>
+      )}
 
       {error && (
         <div className="error-box" role="alert">

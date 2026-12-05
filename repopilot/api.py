@@ -10,7 +10,16 @@ from pathlib import Path
 from typing import Annotated, Any, Protocol
 
 import psycopg
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi import Path as PathParam
 from fastapi.staticfiles import StaticFiles
 from langchain_core.language_models import BaseChatModel
@@ -27,6 +36,14 @@ from repopilot.agent.github import (
     owner_repo,
 )
 from repopilot.agent.graph import AgentResult, RepoAgent
+from repopilot.auth import (
+    SESSION_COOKIE,
+    RateLimiter,
+    client_ip,
+    issue_session,
+    session_valid,
+    token_matches,
+)
 from repopilot.classifier.serve import MODEL_FILE, OnnxIssueClassifier
 from repopilot.config import Settings
 from repopilot.embeddings import Embedder, FastEmbedder
@@ -49,7 +66,9 @@ UI_SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
 }
-API_DOCS = ("/docs", "/redoc")  # Swagger UI and ReDoc load their scripts from a CDN
+API_DOCS = ("/docs", "/redoc")
+LOGIN_ATTEMPTS_PER_MINUTE = 5
+HOUR_SECONDS = 3_600  # Swagger UI and ReDoc load their scripts from a CDN
 
 IssueFetcher = Callable[[str, str, int], Issue]
 
@@ -122,6 +141,10 @@ class DraftOut(BaseModel):
     issue_type_scores: dict[str, float] | None = None
 
 
+class LoginIn(BaseModel):
+    token: str = Field(min_length=1, max_length=500)
+
+
 class TraceOut(BaseModel):
     id: int
     created_at: datetime
@@ -162,6 +185,11 @@ def create_app(
     issue_classifier: IssueClassifier | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    auth_enabled = bool(settings.admin_token)
+    if settings.require_auth and not auth_enabled:
+        raise ValueError("REQUIRE_AUTH is set but ADMIN_TOKEN is empty; refusing to start")
+    if not auth_enabled:
+        log.warning("ADMIN_TOKEN is not set: every endpoint is open. Never deploy like this.")
     store = store or Store(settings.database_url, settings.embed_dim)
     if answerer is None and settings.groq_api_key:
         answerer = GroqAnswerer(settings.groq_api_key, settings.llm_model)
@@ -219,6 +247,45 @@ def create_app(
             sources=list(result.sources),
         )
 
+    public_limiter = RateLimiter(settings.public_requests_per_hour, HOUR_SECONDS)
+    login_limiter = RateLimiter(LOGIN_ATTEMPTS_PER_MINUTE, 60)
+
+    def is_admin(request: Request) -> bool:
+        if not auth_enabled:
+            return True  # local dev mode
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and token_matches(settings.admin_token, token):
+            return True  # API clients and Prometheus
+        cookie = request.cookies.get(SESSION_COOKIE, "")
+        return session_valid(settings.admin_token, cookie, time.time())
+
+    def require_admin(request: Request) -> None:
+        if not is_admin(request):
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                "admin sign-in required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    def public_limits(request: Request) -> None:
+        """Anyone may try the LLM features, within a per-IP rate and a daily spend cap."""
+        if is_admin(request):
+            return
+        if not public_limiter.allow(client_ip(request, settings.trust_proxy)):
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"rate limit reached ({settings.public_requests_per_hour} requests per hour); "
+                "please try again later",
+            )
+        if store.cost_today_usd() >= settings.daily_budget_usd:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "the demo's daily LLM budget is used up; please try again tomorrow",
+            )
+
+    admin_only = [Depends(require_admin)]
+    limited = [Depends(public_limits)]
+
     def require_agent() -> RepoAgent:
         if agent_llm is None:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NO_LLM)
@@ -229,7 +296,7 @@ def create_app(
         store.init_schema()
         yield
 
-    app = FastAPI(title="RepoPilot", version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title="RepoPilot", version="0.6.0", lifespan=lifespan)
 
     # Handlers are plain `def`: psycopg calls are blocking, so FastAPI runs them in a threadpool.
     @app.get("/health")
@@ -243,7 +310,50 @@ def create_app(
             ) from exc
         return {"status": "ok"}
 
-    @app.post("/repos", status_code=status.HTTP_202_ACCEPTED, response_model=RepoOut)
+    @app.post("/auth/login")
+    def login(body: LoginIn, request: Request, response: Response) -> dict[str, bool]:
+        """Swap the admin token for an HttpOnly session cookie, so the browser never keeps it."""
+        if not auth_enabled:
+            return {"admin": True}
+        if not login_limiter.allow(client_ip(request, settings.trust_proxy)):
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS, "too many sign-in attempts; wait a minute"
+            )
+        if not token_matches(settings.admin_token, body.token):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong admin token")
+        ttl = settings.session_hours * HOUR_SECONDS
+        response.set_cookie(
+            SESSION_COOKIE,
+            issue_session(settings.admin_token, ttl, time.time()),
+            max_age=ttl,
+            httponly=True,
+            secure=settings.cookie_secure,
+            samesite="strict",  # also our CSRF defence: no cross-site request carries it
+            path="/",
+        )
+        return {"admin": True}
+
+    @app.post("/auth/logout")
+    def logout(response: Response) -> dict[str, bool]:
+        response.delete_cookie(
+            SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            secure=settings.cookie_secure,
+            samesite="strict",
+        )
+        return {"admin": False}
+
+    @app.get("/auth/me")
+    def me(request: Request) -> dict[str, bool]:
+        return {"admin": is_admin(request), "auth_enabled": auth_enabled}
+
+    @app.post(
+        "/repos",
+        status_code=status.HTTP_202_ACCEPTED,
+        response_model=RepoOut,
+        dependencies=admin_only,
+    )
     def add_repo(body: RepoIn, background: BackgroundTasks) -> dict:
         repo = store.upsert_repo(body.url)
         if not repo["inserted"] and repo["status"] in IN_PROGRESS:
@@ -263,7 +373,7 @@ def create_app(
     def get_repo(repo_id: int) -> dict:
         return _require_repo(store, repo_id)
 
-    @app.post("/repos/{repo_id}/ask", response_model=AskOut)
+    @app.post("/repos/{repo_id}/ask", response_model=AskOut, dependencies=limited)
     def ask(repo_id: int, body: AskIn) -> AskOut:
         _require_ready(store, repo_id)
         if answerer is None:
@@ -297,7 +407,7 @@ def create_app(
             )
         return AskOut(answer=completion.text, sources=[Source(**h) for h in hits])
 
-    @app.post("/repos/{repo_id}/agent", response_model=AgentOut)
+    @app.post("/repos/{repo_id}/agent", response_model=AgentOut, dependencies=limited)
     def ask_agent(repo_id: int, body: AgentIn) -> AgentOut:
         """Like /ask, but the agent searches and reads files over several steps."""
         _require_ready(store, repo_id)
@@ -307,7 +417,11 @@ def create_app(
             trace_agent(trace, result)
         return AgentOut(answer=result.answer, sources=list(result.sources), steps=result.steps)
 
-    @app.post("/repos/{repo_id}/issues/{number}/draft-reply", response_model=DraftOut)
+    @app.post(
+        "/repos/{repo_id}/issues/{number}/draft-reply",
+        response_model=DraftOut,
+        dependencies=limited,
+    )
     def draft_reply(repo_id: int, number: Annotated[int, PathParam(ge=1)]) -> DraftOut:
         """Draft a reply to a GitHub issue of this repo. The draft is returned, never posted."""
         repo = _require_ready(store, repo_id)
@@ -336,7 +450,7 @@ def create_app(
             issue_type_scores=scores,
         )
 
-    @app.post("/classify-issue", response_model=IssueTypeOut)
+    @app.post("/classify-issue", response_model=IssueTypeOut, dependencies=limited)
     def classify_issue(body: IssueIn) -> IssueTypeOut:
         """Bug / feature / question for an issue's title and body, with class probabilities."""
         classifier = get_classifier()
@@ -347,12 +461,12 @@ def create_app(
         scores = classifier.classify_issue(body.title, body.body)
         return IssueTypeOut(label=max(scores, key=scores.get), scores=scores)
 
-    @app.get("/traces", response_model=list[TraceOut])
+    @app.get("/traces", response_model=list[TraceOut], dependencies=admin_only)
     def list_traces(limit: Annotated[int, Query(ge=1, le=500)] = 50) -> list[dict]:
         """Most recent LLM-backed requests, newest first."""
         return store.list_traces(limit)
 
-    @app.get("/stats")
+    @app.get("/stats", dependencies=admin_only)
     def stats(days: Annotated[int, Query(ge=1, le=365)] = 14) -> dict[str, Any]:
         """Requests, error rate, latency percentiles, tokens and cost, overall and per day."""
         raw = store.trace_stats(days)
@@ -363,7 +477,7 @@ def create_app(
             "daily": [_with_error_rate(row) for row in raw["daily"]],
         }
 
-    @app.get("/metrics", include_in_schema=False)
+    @app.get("/metrics", include_in_schema=False, dependencies=admin_only)
     def prometheus_metrics() -> Response:
         return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_LATEST)
 

@@ -6,9 +6,10 @@ RepoPilot clones a repository, splits its source into line-numbered chunks, embe
 Postgres with pgvector, and answers questions with **hybrid retrieval** (vector + keyword search,
 merged with Reciprocal Rank Fusion) and an LLM that must cite `[path:start-end]` for every claim.
 
-> Status: **Phase 5 of 6** — RAG API, a LangGraph agent that investigates code and drafts
-> GitHub issue replies, a LoRA-tuned issue classifier, a React UI and request tracing with a
-> latency and cost dashboard. See [Roadmap](#roadmap).
+> Status: **all 6 phases built** — RAG API, a LangGraph agent that investigates code and
+> drafts GitHub issue replies, a LoRA-tuned issue classifier, a React UI with request tracing
+> and a cost dashboard, and an Azure deployment with an admin login and public-demo limits.
+> See [Roadmap](#roadmap).
 
 ## Evaluation
 
@@ -120,8 +121,44 @@ The UI is served with a strict Content-Security-Policy (scripts only from its ow
 framing), `index.html` with `no-cache` so deploys show up at once, and content-hashed assets
 cached for a year.
 
-**Not yet:** there is no authentication. The dashboard shows every question asked, so the app
-must not be exposed publicly until Phase 6 adds auth.
+## Access control
+
+The live site is a public demo with one admin:
+
+| Who | Can do |
+|---|---|
+| Anyone | Browse indexed repos; Ask, Agent, Draft reply and Classify, **limited to 30 requests per hour per IP** and a **daily LLM budget** (`DAILY_BUDGET_USD`, default $1), enforced from the traced costs |
+| Admin | Everything, without limits: index repos, dashboard, traces, `/metrics` |
+
+The admin signs in with `ADMIN_TOKEN`. The server swaps it for a signed, expiring session cookie
+(HttpOnly, Secure, SameSite=Strict, which also blocks cross-site request forgery), so the token
+never stays in the browser. Scripts and Prometheus can send `Authorization: Bearer <token>`.
+Sign-in attempts are limited to 5 per minute per IP, and comparisons are constant-time.
+Rotating `ADMIN_TOKEN` signs everyone out. With `REQUIRE_AUTH=true` (set in production) the app
+refuses to start without a token; locally, an empty token means an open dev mode.
+
+## Deploy to Azure
+
+`infra/main.bicep` describes the whole stack: Azure Container Apps (scales to zero; the
+embedding model is baked into the image so a cold start needs no download), Azure Database for
+PostgreSQL Flexible Server with pgvector, and Log Analytics. Roughly US$13-15/month, almost
+all of it the database.
+
+```bash
+# 1. Push to main. After CI passes, the deploy workflow publishes ghcr.io/<owner>/repopilot.
+#    Make that package public once: GitHub > Packages > repopilot > Package settings.
+# 2. Create the Azure resources. Secrets are generated locally into ~/.repopilot/production.env
+#    and never printed; the Groq key is read as hidden input.
+az login
+IMAGE=ghcr.io/<owner>/repopilot:latest infra/deploy.sh
+# 3. Let GitHub Actions deploy with OIDC: no Azure password stored in GitHub, and the
+#    identity can only touch this container app.
+infra/setup-github-oidc.sh
+```
+
+From then on every push to main that passes CI is built, pushed, rolled out and smoke-tested
+against `/health`. The issue classifier's model is not in the image (329 MB), so in the cloud
+`/classify-issue` answers 503 until a model is mounted.
 
 ## Issue classifier
 
@@ -238,11 +275,13 @@ repopilot/
   retrieval.py   search modes + optional cross-encoder reranking
   agent/         LangGraph agent graph, read-only tools, GitHub issue client
   observability.py  request tracing context, Prometheus metrics, LLM cost
+  auth.py        admin sessions, rate limiter, client IP behind the ingress
   classifier/    issue dataset builder, TF-IDF and LoRA training, ONNX export and serving
   evals/         golden-set loader, metrics, LLM judge, eval runner and CLI
 evals/           golden question set, results and evaluation write-up
 tests/           unit tests + database-backed store, API and eval tests
 web/             React + TypeScript UI (Vite), built into web/dist
+infra/           Bicep template and deploy scripts for Azure
 ```
 
 ## Roadmap
@@ -256,4 +295,5 @@ web/             React + TypeScript UI (Vite), built into web/dist
    served via ONNX ✅
 5. **Frontend + observability** — React UI, request tracing, Prometheus metrics, latency and
    cost dashboard ✅
-6. **Deploy** — Azure Container Apps, CD from GitHub Actions
+6. **Deploy** — Azure Container Apps + Postgres via Bicep, CD from GitHub Actions with OIDC,
+   admin auth, rate limits and a daily LLM budget ✅
